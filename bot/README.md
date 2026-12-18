@@ -5,7 +5,7 @@ the same signal as the Pine strategy in TradingView. It runs on GitHub Actions e
 so you don't need a paid TradingView plan.
 
 It watches the 15m, 1H and 4H charts of the markets in `bot/markets.json`:
-XAUUSD, NAS100, BTC, 1000PEPE, ZEC, HYPE, LIT, PENGU and FARTCOIN.
+XAUUSD, NAS100, BTC, 1000PEPE, ZEC, HYPE, LIT, PENGU and FARTCOIN. XAUUSD is also watched on 5m.
 
 | Market | Price source | Note |
 |---|---|---|
@@ -30,7 +30,9 @@ GitHub can start a run a few minutes late, so a message can arrive a few minutes
    - `TELEGRAM_CHAT_ID`
    - `TWELVEDATA_API_KEY`
 5. **Optional:** to add or remove a market or timeframe, edit `bot/markets.json` on GitHub
-   (timeframes can be `15m`, `1h`, `4h`; crypto symbols use the `COIN_USDT` form).
+   (timeframes can be `5m`, `15m`, `1h`, `4h`; crypto symbols use the `COIN_USDT` form).
+   To add a timeframe to one market only, give it `"extra_timeframes": ["5m"]`, like XAUUSD;
+   to give it its own list instead of the default, use `"timeframes": [...]` on that market.
 6. **Test it.** Go to Actions > "EMA 9/20 Telegram alerts" > Run workflow, tick
    "Send a test message", and run. You should get a TEST message in Telegram.
 
@@ -40,9 +42,12 @@ After that it runs by itself. The first run only remembers where it is, and ever
 
 - Each market and timeframe is only fetched after a new candle has closed, and at most once every
   10 minutes while waiting (weekends, the daily break, late data). Twelve Data is only used for gold:
-  about 130 requests on a trading day, at most about 430 on a weekend, against 800 free a day.
+  about 420 requests on a trading day (most of them for 5m), at most about 580 on a weekend, against 800 free a day.
+  Adding more Twelve Data markets or timeframes can go over the free limit.
 - If a market's prices can't be read (for example a coin isn't listed), you get one Telegram
   message about it, and another when it works again.
-- If the bot was down for a while, it only sends crosses from the last two candles, not old ones.
+- If the bot was down for a while, it only sends crosses from the last two candles (last 20 minutes on 5m), not old ones.
+- On 5m, GitHub often starts runs late, so a 5m alert can arrive several minutes after the candle closes,
+  and runs GitHub skips entirely can make an alert arrive marked "(late)".
 - GitHub pauses scheduled runs if the repo has no activity for 60 days. It emails you first,
   and you can turn the workflow back on in the Actions tab.

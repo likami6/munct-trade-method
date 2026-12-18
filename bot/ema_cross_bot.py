@@ -21,10 +21,11 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-TF_MIN = {"15m": 15, "1h": 60, "4h": 240}
-TF_LABEL = {"15m": "15m", "1h": "1H", "4h": "4H"}
+TF_MIN = {"5m": 5, "15m": 15, "1h": 60, "4h": 240}
+TF_LABEL = {"5m": "5m", "15m": "15m", "1h": "1H", "4h": "4H"}
 WIB = timezone(timedelta(hours=7))
 RETRY_GAP = timedelta(minutes=10)  # min time between fetches of one market/timeframe
+MAX_AGE = timedelta(minutes=20)  # still send a cross this old when GitHub starts a run late (5m charts)
 UA = "Mozilla/5.0 (X11; Linux x86_64) ema-cross-bot"
 
 
@@ -62,7 +63,7 @@ def src_gate(symbol, tf):
 
 
 def src_mexc(symbol, tf):
-    iv = {"15m": "Min15", "1h": "Min60", "4h": "Hour4"}[tf]
+    iv = {"5m": "Min5", "15m": "Min15", "1h": "Min60", "4h": "Hour4"}[tf]
     end = int(datetime.now(timezone.utc).timestamp())
     q = urllib.parse.urlencode({"interval": iv, "start": end - 500 * TF_MIN[tf] * 60, "end": end})
     res = http_json(f"https://contract.mexc.com/api/v1/contract/kline/{symbol}?{q}")
@@ -73,7 +74,7 @@ def src_mexc(symbol, tf):
 
 
 def src_twelvedata(symbol, tf):
-    iv = {"15m": "15min", "1h": "1h", "4h": "4h"}[tf]
+    iv = {"5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h"}[tf]
     q = urllib.parse.urlencode({"symbol": symbol, "interval": iv, "outputsize": 500,
                                 "timezone": "UTC", "apikey": env("TWELVEDATA_API_KEY", "")})
     res = http_json(f"https://api.twelvedata.com/time_series?{q}")
@@ -88,7 +89,7 @@ def src_twelvedata(symbol, tf):
 
 def src_yahoo(symbol, tf):
     # Yahoo has no 4h candles, so 4h is built from 1h candles (UTC 00/04/08/12/16/20).
-    iv, rng = ("15m", "30d") if tf == "15m" else ("60m", "180d")
+    iv, rng = {"5m": ("5m", "10d"), "15m": ("15m", "30d")}.get(tf, ("60m", "180d"))
     q = urllib.parse.urlencode({"interval": iv, "range": rng})
     res = http_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?{q}")
     r = res["chart"]["result"][0]
@@ -187,12 +188,16 @@ def main():
     state_file = env("STATE_FILE", "bot/state.json")
     with open(env("MARKETS_FILE", "bot/markets.json")) as f:
         cfg = json.load(f)
-    tfs = [tf for tf in cfg.get("timeframes", ["15m"]) if tf in TF_MIN]
+    default_tfs = cfg.get("timeframes", ["15m"])
+
+    def market_tfs(m):
+        """A market's own "timeframes" replace the default list; "extra_timeframes" are added to it."""
+        tfs = m.get("timeframes", default_tfs) + m.get("extra_timeframes", [])
+        return sorted({tf for tf in tfs if tf in TF_MIN}, key=TF_MIN.get)
 
     if "--test" in sys.argv:
-        names = ", ".join(m["name"] for m in cfg["markets"])
-        send_telegram(f"TEST: EMA {fast_len}/{slow_len} bot is connected.\n"
-                      f"Timeframes: {', '.join(TF_LABEL[t] for t in tfs)}\nMarkets: {names}")
+        lines = [f"{m['name']} ({', '.join(TF_LABEL[t] for t in market_tfs(m))})" for m in cfg["markets"]]
+        send_telegram(f"TEST: EMA {fast_len}/{slow_len} bot is connected.\nMarkets:\n" + "\n".join(lines))
         print("Test message sent.")
         return
 
@@ -206,7 +211,7 @@ def main():
 
     now = datetime.now(timezone.utc)
     for m in cfg["markets"]:
-        for tf in tfs:
+        for tf in market_tfs(m):
             key = f"{m['name']}|{tf}"
             st = state["markets"].setdefault(key, {})
             step = timedelta(minutes=TF_MIN[tf])
@@ -214,9 +219,11 @@ def main():
             if seen is not None and now < seen + 2 * step:
                 continue  # no new candle has closed since the last check
             last_fetch = datetime.fromisoformat(st["last_fetch"]) if st.get("last_fetch") else None
-            if last_fetch is not None and now < last_fetch + RETRY_GAP:
+            waiting = st.get("waiting", True)  # last fetch got no new candle, or failed
+            if waiting and last_fetch is not None and now < last_fetch + RETRY_GAP:
                 continue  # market closed (weekend, daily break) or data late: don't ask again yet
             st["last_fetch"] = now.isoformat()
+            st["waiting"] = True
             try:
                 bars = fetch_closed(m, tf, now)
             except Exception as e:  # one bad market must not stop the others
@@ -228,10 +235,11 @@ def main():
             if st.get("error"):
                 send_telegram(f"{m['name']} {TF_LABEL[tf]} prices are working again.")
             st["error"] = False
+            st["waiting"] = seen is not None and bars[-1][0] <= seen
             if seen is not None:
                 for i, d in find_crosses(bars, fast_len, slow_len):
                     t, price = bars[i]
-                    if t <= seen or t < bars[-1][0] - step:
+                    if t <= seen or t < bars[-1][0] - max(step, MAX_AGE):
                         continue  # already sent, or too old to still be useful
                     tp = tp_level(m, price, d)
                     closed_at = (t + step).astimezone(WIB).strftime("%d %b %H:%M")
